@@ -20,6 +20,16 @@ Traditional finite mixture models (such as Growth Mixture Modeling) require rese
 
 Simply provide a maximum candidate polynomial degree, and the algorithm will automatically prune redundant higher-order terms, revealing the true, parsimonious trajectory equation for every latent class.
 
+
+| Example case  |  |
+| :---: | :---: |
+| ![baseline](base.png) | ![Null topology](null.png) |
+| *example case* | *Null topology case* |
+| ![Misspecification](miss.png) | ![High noise](hn.png) |
+| *Misspecification (one cureve is exponential and the other is sin function)* | *Enlarge noise and smaller sample  from baseline* |
+
+
+
 ## Installation
 
 Install the package directly from PyPI:
