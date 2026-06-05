@@ -25,7 +25,7 @@ Simply provide a maximum candidate polynomial degree, and the algorithm will aut
 Install the package directly from PyPI:
 
 ```bash
-pip install git+[https://github.com/YourUsername/find-lcta.git@v1.0](https://github.com/YourUsername/find-lcta.git@v1.0)
+pip install git+[https://github.com/ychsu987/FIND-LCTA.git@v1.0](https://github.com/ychsu987/FIND-LCTA.git@v1.0)
 ```
 
 *Dependencies*: numpy, pandas, scikit-learn, scipy, matplotlib
