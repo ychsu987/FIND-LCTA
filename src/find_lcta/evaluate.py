@@ -1,192 +1,230 @@
 import numpy as np
 import pandas as pd
-from sklearn.metrics import mean_squared_error, f1_score, classification_report
+from sklearn.metrics import f1_score, classification_report,adjusted_rand_score, confusion_matrix
 from scipy.optimize import linear_sum_assignment
-from scipy.special import logsumexp
-from scipy.stats import norm, chi2, mode
-import matplotlib.pyplot as plt
 
 
-def evaluate_curve_accuracy(model, df_synthetic, time_col='Time', obs_col='Observation', true_class_col='True_Class'):
+# src/find_lcta/evaluate.py
+from .model import FindLCMM
+
+def select_optimal_k(X_fixed, X_random, y, patient_ids, k_range=range(2, 6), gammas=[0.0, 0.5, 1.0], criterion='ebic50', min_class_size=0.03, **model_kwargs):
     """
-    Evaluates how closely the model's estimated trajectories match the true ground-truth trajectories.
-    Solves the label-switching problem using the Hungarian Algorithm.
+    Evaluates latent classes across a range of K.
+    Selects the ultimate best model based on the pre-specified criterion.
     """
-    # 1. Extract unique time points to evaluate the curves
-    times = np.sort(df_synthetic[time_col].unique())
+    results = []
+    all_fitted_models = {} 
     
-    # 2. Reconstruct the "True Curves"
-    # The Law of Large Numbers means the empirical mean of the true class at each time 
-    # point perfectly approximates the true noise-free underlying mathematical equation.
-    true_classes = sorted(df_synthetic[true_class_col].unique())
-    n_true = len(true_classes)
-    
-    true_curves = {}
-    for c in true_classes:
-        true_curves[c] = df_synthetic[df_synthetic[true_class_col] == c].groupby(time_col)[obs_col].mean().values
-        
-    # ====================================================================
-    # 3. Reconstruct the "Estimated Curves" 
-    # UPDATED: Now uses the clean predict_curve() helper method!
-    # ====================================================================
-    n_est = model.n_components
-    
-    est_curves = {}
-    for k in range(n_est):
-        est_curves[k] = model.predict_curve(times, class_k=k)
-        
-    # 4. Build a Cost Matrix (RMSE between every true curve and every estimated curve)
-    cost_matrix = np.zeros((n_true, n_est))
-    for i, c_true in enumerate(true_classes):
-        for j, c_est in enumerate(range(n_est)):
-            cost_matrix[i, j] = np.sqrt(mean_squared_error(true_curves[c_true], est_curves[c_est]))
-            
-    # 5. Use the Hungarian Algorithm to find the optimal 1-to-1 matching
-    # This automatically solves the label-switching problem
-    row_ind, col_ind = linear_sum_assignment(cost_matrix)
-    
-    # 6. Compile Results and Print Report
-    print("="*45)
-    print("   GROUND-TRUTH TRAJECTORY RECOVERY   ")
-    print("="*45)
-    
-    total_rmse = 0
-    mapping = {}
-    
-    for true_idx, est_idx in zip(row_ind, col_ind):
-        true_c = true_classes[true_idx]
-        rmse = cost_matrix[true_idx, est_idx]
-        total_rmse += rmse
-        mapping[est_idx] = true_c
-        print(f"True Class {true_c}  <-->  Model Class {est_idx} | Curve RMSE: {rmse:.3f}")
-        
-    avg_rmse = total_rmse / len(row_ind)
-    print("-" * 45)
-    print(f"Average Trajectory RMSE: {avg_rmse:.3f}")
-    
-    # Check for unmatched or dropped classes
-    if n_est > n_true:
-        unmatched_est = set(range(n_est)) - set(col_ind)
-        print(f"\nWarning: Model found extra classes {unmatched_est} not present in Ground Truth.")
-    elif n_true > n_est:
-        unmatched_true = set(true_classes) - set(row_ind)
-        print(f"\nWarning: Model missed True Classes {unmatched_true}.")
-        
-    print("="*45)
-    
-    # ==========================================
-    # 7. Visual Confirmation Plot
-    # ==========================================
-    plt.figure(figsize=(10, 6))
-    colors = plt.get_cmap('tab10') 
-    
-    # Plot in pairs (True followed immediately by its matched Estimate)
-    # This ensures they are grouped sequentially in the legend!
-    for true_idx, true_c in enumerate(true_classes):
-        group_color = colors(true_idx) # Guaranteed safe color mapping
-        
-        # 1. Plot the Ground Truth Curve
-        plt.plot(times, true_curves[true_c], color=group_color, linewidth=7, 
-                 alpha=0.25, label=f"True Class {true_c} (Ground Truth)")
-        
-        # 2. Find the Estimated Curve that matched to this True Class
-        matched_est = [e_idx for e_idx, t_c in mapping.items() if t_c == true_c]
-        
-        if matched_est:
-            est_idx = matched_est[0]
-            # Plot the matched curve using the EXACT same color
-            plt.plot(times, est_curves[est_idx], color=group_color, linewidth=2.5, 
-                     linestyle='--', marker='o', 
-                     label=f"↳ Model Class {est_idx} (Recovers True {true_c})")
-
-    # 3. Handle Spurious/Over-extracted classes gracefully
-    unmatched_est = set(range(n_est)) - set(mapping.keys())
-    for est_idx in unmatched_est:
-        # Plot unmatched noise classes in grey so they don't steal a primary color
-        plt.plot(times, est_curves[est_idx], color='gray', linewidth=2, 
-                 linestyle=':', marker='x', 
-                 label=f"Model Class {est_idx} (Unmatched/Spurious)")
-        
-    plt.title("Latent Class Functional Form Recovery: Estimated vs Ground Truth", fontsize=14, pad=15)
-    plt.xlabel(time_col, fontsize=12)
-    plt.ylabel(obs_col, fontsize=12)
-    
-    # Place legend outside, visually grouping the pairs
-    plt.legend(bbox_to_anchor=(1.02, 1), loc='upper left', borderaxespad=0., framealpha=0.9)
-    plt.grid(True, linestyle='--', alpha=0.4)
-    plt.tight_layout()
-    plt.show()
-    
-    return {'mapping': mapping, 'average_rmse': avg_rmse, 'cost_matrix': cost_matrix}
-
-
-def evaluate_trajectory_model(model, true_labels=None):
-    """
-    Evaluates a fitted LatentTrajectoryLASSO model, returning standard mixture modeling metrics.
-    """
-    if not hasattr(model, 'gamma_'):
-        raise ValueError("Model must be fitted before evaluation.")
-        
-    n_individuals, n_components = model.gamma_.shape
-    
-    # 1. Calculate Information Criteria
-    # (Extract log-likelihood and parameter counts from the model)
-    n_params = (n_components - 1) + n_components 
-    for lasso_model in model.models_:
-        n_params += np.sum(lasso_model.coef_ != 0) + 1 
-        
-    bic = -2 * model.log_likelihood_ + n_params * np.log(n_individuals)
-    aic = -2 * model.log_likelihood_ + 2 * n_params
-    
-    # 2. Calculate Average Posterior Probabilities (APP)
-    predicted_labels = model.labels_
-    app_scores = []
-    class_sizes = []
-    
-    for k in range(n_components):
-        # Find individuals assigned to class k
-        idx_k = np.where(predicted_labels == k)[0]
-        class_sizes.append(len(idx_k))
-        
-        if len(idx_k) > 0:
-            # Average of their probabilities of belonging to class k
-            app = np.mean(model.gamma_[idx_k, k])
-            app_scores.append(app)
-        else:
-            app_scores.append(0.0)
-            
-    # 3. Calculate Relative Entropy
-    # Add tiny epsilon to prevent log(0)
-    gamma_safe = np.clip(model.gamma_, 1e-15, 1.0)
-    raw_entropy = np.sum(-gamma_safe * np.log(gamma_safe))
-    max_entropy = n_individuals * np.log(n_components) if n_components > 1 else 1.0
-    relative_entropy = 1.0 - (raw_entropy / max_entropy)
-    
-    # 4. Print Report
-    print("="*40)
-    print("   TRAJECTORY MODEL EVALUATION   ")
-    print("="*40)
-    print(f"Log-Likelihood: {model.log_likelihood_:.2f}")
-    print(f"Number of Params: {n_params}")
-    print(f"BIC: {bic:.2f} (Lower is better)")
-    print(f"AIC: {aic:.2f} (Lower is better)")
-    print(f"Relative Entropy: {relative_entropy:.3f} (Closer to 1.0 is better)")
-    print("-" * 40)
-    
-    print("Class Diagnostics:")
-    for k in range(n_components):
-        pct = (class_sizes[k] / n_individuals) * 100
-        print(f"  Class {k}: {class_sizes[k]} individuals ({pct:.1f}%) | APP = {app_scores[k]:.3f}")
-        
-    
-    return {
-        'BIC': bic,
-        'AIC': aic,
-        'Entropy': relative_entropy,
-        'APP': app_scores,
-        'Class_Sizes': class_sizes
+    # 1. Map user-friendly arguments to exact DataFrame columns
+    criterion_map = {
+        'aic': 'AIC',
+        'bic': 'EBIC_gamma_0.0',     # EBIC with gamma=0 is exactly standard BIC
+        'ebic0': 'EBIC_gamma_0.0',
+        'ebic50': 'EBIC_gamma_0.5',
+        'ebic100': 'EBIC_gamma_1.0'
     }
+    
+    criterion_key = criterion.lower()
+    if criterion_key not in criterion_map:
+        raise ValueError(f"Criterion must be one of: {list(criterion_map.keys())}")
+        
+    target_col = criterion_map[criterion_key]
 
+    for k in k_range:
+        print(f"\n--- Evaluating K = {k} ---")
+        
+        model = FindLCMM(n_classes=k, min_class_size=min_class_size, **model_kwargs)
+        
+        try:
+            model.fit(X_fixed, X_random, y, patient_ids)
+            
+            # Final safeguard for splinters that survived the loop
+            min_class_proportion = np.min(model.pi)
+            if min_class_proportion < min_class_size:
+                print(f"    [Rejected] K={k} extracted a splinter class (Size: {min_class_proportion:.1%})")
+                continue
+                
+            all_fitted_models[k] = model
+            df = model._calculate_degrees_of_freedom()
+            ll = model.final_log_likelihood_
+            
+            # 2. Store base metrics including standard AIC
+            metrics = {
+                'K': k,
+                'Log_Likelihood': ll,
+                'Effective_DF': df,
+                'Min_Class_Size': min_class_proportion,
+                'AIC': 2 * df - 2 * ll  # Standard AIC formula
+            }
+            
+            # 3. Calculate EBIC for every gamma in our grid
+            for gamma in gammas:
+                metrics[f'EBIC_gamma_{gamma}'] = model.ebic(gamma=gamma)
+                
+            results.append(metrics)
+            print(f"    Success: LL={ll:.2f}, DF={df}")
+            
+        except Exception as e:
+            # Catches the ValueError thrown by the n_init loop if all attempts fail
+            print(f"    [Failed] K={k} encountered an error: {e}")
+
+    # Convert results to a clean DataFrame
+    df_results = pd.DataFrame(results)
+    
+    if df_results.empty:
+        raise ValueError("All K evaluations failed. No models survived.")
+        
+    # 4. Select the ultimate winner based on the chosen criterion
+    best_k = df_results.loc[df_results[target_col].idxmin(), 'K']
+    best_model = all_fitted_models[best_k]
+    
+    print(f"\n=======================================================")
+    print(f" WINNER SELECTED: K = {best_k} (Criterion: {criterion.upper()})")
+    print(f"=======================================================")
+            
+    return df_results, best_model, best_k
+
+# --- How to run it ---
+# df_metrics, fitted_models, optimal_k_dict = select_optimal_k(X_f, X_r, y, p_ids, k_range=[2,3,4,5])
+# print(df_metrics)
+# print("Optimal K chosen by each Gamma:", optimal_k_dict)
+
+def evaluate_clustering_accuracy(true_classes, predicted_classes):
+    """
+    Evaluates how accurately the model assigned individuals to their true latent classes.
+    
+    Uses the Adjusted Rand Index (ARI) to account for label permutation 
+    (e.g., the model calling Class 1 "Class 3", which is mathematically equivalent).
+    
+    Parameters:
+    -----------
+    true_classes : array-like
+        The ground truth class labels from the simulation.
+    predicted_classes : array-like
+        The hard class assignments output by model.predict().
+        
+    Returns:
+    --------
+    ari_score : float
+        1.0 indicates perfect matching; 0.0 indicates random assignment.
+    """
+    ari = adjusted_rand_score(true_classes, predicted_classes)
+    return ari
+
+def evaluate_parameter_recovery(true_beta, est_beta, true_sigma=None, est_sigma=None):
+    """
+    Evaluates both the numerical accuracy and the sparsity recovery of the parameters.
+    
+    Parameters:
+    -----------
+    true_beta, est_beta : arrays
+        The ground truth and estimated fixed effects coefficients.
+    true_sigma, est_sigma : arrays, optional
+        The ground truth and estimated random effects covariance matrices.
+        
+    Returns:
+    --------
+    metrics : dict
+        Contains RMSE and Sparsity True Positive/False Positive rates.
+    """
+    metrics = {}
+    
+    # 1. Fixed Effects (Beta) Numerical Error
+    metrics['beta_rmse'] = np.sqrt(np.mean((true_beta - est_beta)**2))
+    
+    # 2. Fixed Effects (Beta) Sparsity Recovery
+    # Did it correctly identify true zeros and true non-zeros?
+    true_zeros = (true_beta == 0)
+    est_zeros = (est_beta == 0)
+    
+    true_non_zeros = (true_beta != 0)
+    est_non_zeros = (est_beta != 0)
+    
+    # True Positive Rate (Sensitivity): % of true signals correctly kept
+    if np.sum(true_non_zeros) > 0:
+        tpr = np.sum(true_non_zeros & est_non_zeros) / np.sum(true_non_zeros)
+        metrics['beta_tpr'] = tpr
+    
+    # False Positive Rate: % of true noise terms mistakenly kept
+    if np.sum(true_zeros) > 0:
+        fpr = np.sum(true_zeros & est_non_zeros) / np.sum(true_zeros)
+        metrics['beta_fpr'] = fpr
+        
+    # 3. Random Effects (Sigma) Evaluation (if provided)
+    if true_sigma is not None and est_sigma is not None:
+        metrics['sigma_rmse'] = np.sqrt(np.mean((true_sigma - est_sigma)**2))
+        
+        true_cov_zeros = (true_sigma == 0)
+        est_cov_zeros = (est_sigma == 0)
+        true_cov_non_zeros = (true_sigma != 0)
+        est_cov_non_zeros = (est_sigma != 0)
+        
+        if np.sum(true_cov_non_zeros) > 0:
+            metrics['sigma_tpr'] = np.sum(true_cov_non_zeros & est_cov_non_zeros) / np.sum(true_cov_non_zeros)
+        if np.sum(true_cov_zeros) > 0:
+            metrics['sigma_fpr'] = np.sum(true_cov_zeros & est_cov_non_zeros) / np.sum(true_cov_zeros)
+            
+    return metrics
+
+def align_and_evaluate_parameters(model, patient_true, pred_cls, true_betas, true_sigmas=None):
+    """
+    Aligns estimated latent class parameters to ground-truth class order via
+    Hungarian matching on the patient-level confusion matrix, then evaluates
+    parameter and sparsity recovery.
+
+    Parameters
+    ----------
+    model : FindLCMM
+        Fitted model instance with `n_classes`, `beta`, and optional `Sigma`.
+    patient_true : array-like of shape (n_patients,)
+        Ground-truth latent class labels per patient (0 .. K-1).
+    pred_cls : array-like of shape (n_patients,)
+        Predicted latent class labels per patient (0 .. K-1).
+    true_betas : array-like of shape (K, P_fixed)
+        Ground-truth fixed-effect coefficient matrix/list.
+    true_sigmas : array-like of shape (K, Q_random, Q_random), optional
+        Ground-truth random-effect covariance matrices.
+
+    Returns
+    -------
+    dict
+        Output dictionary from `evaluate_parameter_recovery`, plus
+        `'label_mapping'` (`{pred_k: true_k}`) for inspection.
+    """
+    true_beta_arr = np.asarray(true_betas, dtype=float)
+    K = len(true_beta_arr)
+
+    if model.n_classes != K:
+        raise ValueError(
+            f"Cannot align parameters: model has K={model.n_classes}, "
+            f"but ground truth has K={K}."
+        )
+
+    # Confusion matrix: rows = true class, cols = predicted class
+    cm = confusion_matrix(patient_true, pred_cls, labels=np.arange(K))
+    true_ind, pred_ind = linear_sum_assignment(-cm)
+
+    est_beta_aligned = np.zeros_like(model.beta, dtype=float)
+    for true_k, pred_k in zip(true_ind, pred_ind):
+        est_beta_aligned[true_k] = model.beta[pred_k]
+
+    if true_sigmas is not None and getattr(model, "Sigma", None) is not None:
+        true_sigma_arr = np.asarray(true_sigmas, dtype=float)
+        est_sigma_aligned = np.zeros_like(model.Sigma, dtype=float)
+        for true_k, pred_k in zip(true_ind, pred_ind):
+            est_sigma_aligned[true_k] = model.Sigma[pred_k]
+    else:
+        true_sigma_arr = None
+        est_sigma_aligned = None
+
+    metrics = evaluate_parameter_recovery(
+        true_beta_arr,
+        est_beta_aligned,
+        true_sigma_arr,
+        est_sigma_aligned,
+    )
+    metrics["label_mapping"] = {int(p): int(t) for t, p in zip(true_ind, pred_ind)}
+    return metrics
 
 def calculate_matched_f1(y_true, y_pred):
     """
@@ -223,79 +261,3 @@ def calculate_matched_f1(y_true, y_pred):
     print(classification_report(y_true, y_pred_aligned))
     
     return f1, label_mapping
-
-
-def simulate_likelihood_ratio_test(model, df_synthetic, true_pi, true_sigma, true_curves_dict):
-    """
-    Performs a Likelihood Ratio Test comparing the estimated model to the True Generating Model.
-    
-    true_pi: List of true class proportions (e.g., [0.33, 0.33, 0.34])
-    true_sigma: The true noise_std used in generation (e.g., 2.5)
-    true_curves_dict: A dictionary mapping true class index to an array of true y-values at each time point.
-    """
-    # 1. Extract data structures
-    unique_ids = df_synthetic['Individual_ID'].unique()
-    times = np.sort(df_synthetic['Time'].unique())
-    n_individuals = len(unique_ids)
-    n_classes = len(true_pi)
-    
-    # Group the actual observations by individual
-    y_grouped = [df_synthetic[df_synthetic['Individual_ID'] == uid]['Observation'].values for uid in unique_ids]
-    
-    # 2. Calculate the True Log-Likelihood
-    log_gamma_true_unnorm = np.zeros((n_individuals, n_classes))
-    
-    for i, y_i in enumerate(y_grouped):
-        for k in range(n_classes):
-            # The true predicted values are exactly the generated curve
-            true_preds_ik = true_curves_dict[k]
-            
-            # Log PDF of the true normal distribution
-            ll_ik = np.sum(norm.logpdf(y_i, loc=true_preds_ik, scale=true_sigma))
-            log_gamma_true_unnorm[i, k] = np.log(true_pi[k]) + ll_ik
-            
-    # Marginalize across classes to get the total True Log-Likelihood
-    log_marginal_true = logsumexp(log_gamma_true_unnorm, axis=1)
-    ll_true = np.sum(log_marginal_true)
-    
-    # 3. Get the Estimated Log-Likelihood and count parameters
-    ll_est = model.log_likelihood_
-    
-    # Count degrees of freedom (Parameters = class weights + variances + non-zero lasso coefs)
-    df = (model.n_components - 1) + model.n_components
-    for lasso_model in model.models_:
-        df += np.sum(lasso_model.coef_ != 0) + 1  # +1 for intercept
-        
-    # 4. Calculate Likelihood Ratio Test Statistic and P-Value
-    D = 2 * (ll_est - ll_true)
-    
-    # Because of numerical quirks or heavy LASSO penalties, ll_est might occasionally 
-    # dip slightly below ll_true. In this case, D is negative, and p-value is effectively 1.0.
-    if D < 0:
-        p_value = 1.0
-        D = 0.0
-    else:
-        p_value = chi2.sf(D, df) # Survival function (1 - CDF)
-        
-    # 5. Print Report
-    print("="*45)
-    print("      SIMULATION LIKELIHOOD RATIO TEST      ")
-    print("="*45)
-    print(f"Estimated Model Log-Likelihood:  {ll_est:.2f}")
-    print(f"True Model Log-Likelihood:       {ll_true:.2f}")
-    print(f"Test Statistic (D):              {D:.2f}")
-    print(f"Degrees of Freedom (df):         {df}")
-    print("-" * 45)
-    print(f"P-Value: {p_value:.4f}")
-    
-    if p_value > 0.05:
-        print("\n>>> RESULT: PASS")
-        print("We fail to reject the null hypothesis.")
-        print("The estimated model is statistically indistinguishable from the true mathematical reality!")
-    else:
-        print("\n>>> RESULT: FAIL (Significant Difference)")
-        print("The estimated model significantly deviated from the true model.")
-        print("(This often happens if LASSO overly penalized important terms).")
-    print("="*45)
-    
-    return p_value
