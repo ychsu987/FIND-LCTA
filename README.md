@@ -2,25 +2,39 @@
 
 **Dual-Penalized Latent Class Trajectory Analysis (`FindLCMM`)**
 
-## Key Features
-* **Automated Functional Form Discovery (Weighted LASSO):** Embeds 5-fold cross-validated weighted LASSO with the 1-Standard Error (1-SE) rule directly inside the EM loop to shrink unnecessary polynomial curvature (e.g., $t^3$, $t^2$) to exactly `0.0` per latent class.
-* **General-$p$ Random-Effects Network Discovery (Graphical Lasso):** Recovers sparse, class-specific random-effects covariance ($\boldsymbol{\Sigma}_k$) and precision ($\boldsymbol{\Theta}_k$) matrices for arbitrary $p$ random effects (polynomial slopes and/or covariates).
-* **Scale-Invariant Orthogonal Basis:** Maps time onto $[-1, 1]$ and expands via orthogonal Legendre polynomials (`build_design_matrices`) so linear and higher-order terms are penalized fairly without collinearity collapse.
-* **Model Selection & Splinter Guardrail:** Evaluates candidate class counts $K$ via AIC, BIC, and Extended BIC ($\text{EBIC}_{\gamma}$) while rejecting collapsed splinter classes (`min_class_size`).
-* **High-Performance Vectorized Backend:** Uses $p \times p$ Woodbury / Matrix Determinant Lemma E-steps and BLUPs, connected-component general-$p$ Graphical Lasso, LARS-Gram weighted LASSO CV, `K-Means++` smart initialization, and flat multi-core `joblib` Monte Carlo sweeps.
+> Simultaneous **latent subpopulation discovery**, **automated functional-form selection** (Adaptive LASSO), and **class-specific random-effects network recovery** (Graphical Lasso) for longitudinal data.
+
+![FindLCMM Joint Discovery: Latent Trajectories and Class-Specific Random-Effects Networks](simulation_outputs/pitch_model_overview.png)
+*Example output on a $p = 5$ longitudinal cohort with time-varying covariates: `FindLCMM` jointly discovers each subpopulation's parsimonious polynomial trajectory (top) and its sparse between-person random-effects partial-correlation network derived from $\hat{\boldsymbol{\Theta}}_k = \hat{\boldsymbol{\Sigma}}_k^{-1}$ (bottom).*
 
 ---
 
-Traditional finite mixture models (such as Growth Mixture Modeling and unpenalized LCMMs) require analysts to manually pre-specify the polynomial degree of every unobserved subpopulation and choose between an arbitrarily diagonal or dense random-effects covariance matrix. This creates a combinatorial search bottleneck and often leads to misspecification, non-convergence, or over-extraction of spurious classes.
+## Why `FindLCMM`?
 
-**FIND-LCTA (`FindLCMM`)** automates both structural decisions simultaneously inside a dual-penalized EM framework: provide a maximum candidate polynomial degree and $p$ candidate random effects, and the algorithm discovers each subpopulation's parsimonious mean trajectory and sparse within-class random-effects structure.
+Traditional finite mixture trajectory models (such as Group-Based Trajectory Modeling and unpenalized Latent Class Mixed Models) force analysts to manually guess the polynomial degree of every latent subgroup and choose between an arbitrarily diagonal or unconstrained dense random-effects covariance matrix. As the number of random effects $p$ grows, unconstrained LCMMs rapidly become over-parameterized or fail to converge, while diagonal models miss meaningful individual-level couplings.
 
-| Example Cases | |
+**`FindLCMM`** resolves both bottlenecks inside a unified **dual-penalized Laird–Ware EM** framework:
+
+* **Automated Functional Form Discovery (Adaptive LASSO + 1-SE `GroupKFold` CV):** Uses an orthogonal Legendre polynomial basis on $[-1, 1]$ with Zou (2006) Adaptive LASSO (`adaptive_gamma=1.0`) and patient-grouped 5-fold cross-validation (`cv_strategy="group"`) to shrink redundant curvature ($t^2, t^3$) and irrelevant covariates to exact `0.0` per latent class without biasing true signals.
+* **General-$p$ Random-Effects Network Discovery (Graphical Lasso + Foygel–Drton EBIC):** Recovers sparse, class-specific precision matrices $\hat{\boldsymbol{\Theta}}_k = \hat{\boldsymbol{\Sigma}}_k^{-1}$ for arbitrary $p$ random effects (polynomial slopes and/or time-varying covariates), interpretable as **class-specific between-person Gaussian Graphical Models**.
+* **Automated Class Enumeration & Splinter Guardrail:** Compares candidate class counts $K$ via AIC, BIC, and Extended BIC ($\text{EBIC}_{\gamma}$) while rejecting collapsed splinter classes (`min_class_size`).
+* **High-Performance Vectorized Backend:** Combines $p \times p$ Woodbury / Matrix Determinant Lemma E-steps and BLUPs, Witten–Friedman–Simon connected-component Graphical Lasso, exact piecewise-linear LARS-Gram CV paths, residual-scaled `K-Means++` smart initialization, and flat unordered multi-core `joblib` sweeps (~1–3s per full $K \in \{2..5\}$ replication).
+
+---
+
+## Monte Carlo Operating-Boundary Validation
+
+Across two-factor Monte Carlo grids varying **model identifiability** ($J_{\min}$, minimum pairwise symmetrized KL divergence) and **class imbalance** ($\text{IR}$ up to $20:1$), `FindLCMM` achieves **100% TPR / 0% FPR** fixed-effects sparsity recovery across all converged regimes, monotonic $\beta$-RMSE reduction, and clean Exact-$K$ recovery even under severe imbalance and $p = 5$ random-effects networks:
+
+| `mean_driven` ($N=1000, T=7, R=50$) | `complex_mixture` ($N=1000, T=7, R=50$) |
 | :---: | :---: |
-| ![baseline](base.png) | ![Null topology](null.png) |
-| *Baseline heterogeneous trajectories* | *Null topology case* |
-| ![Misspecification](miss.png) | ![High noise](hn.png) |
-| *Misspecification (exponential and sinusoidal curves)* | *Higher noise and smaller sample size* |
+| ![Operating Boundary: Mean-Driven](simulation_outputs/operating_boundary_mean_driven.png) | ![Operating Boundary: Complex Mixture](simulation_outputs/operating_boundary_complex_mixture.png) |
+| *Heterogeneous trajectories with diagonal $\boldsymbol{\Sigma}_k$ (2,400 runs)* | *Heterogeneous trajectories + class-specific $\boldsymbol{\Sigma}_k$ (2,400 runs)* |
+
+### High-Dimensional $p = 5$ Sparse Random-Effects Networks ($N=1000, T=12, R=10$)
+
+![Operating Boundary: High-Dim p=5 Sparse Precision Networks](simulation_outputs/operating_boundary_network_p5.png)
+*Joint recovery on $p = 5$ random effects (`Intercept`, `Linear Slope`, and 3 time-varying covariates; 10 potential off-diagonal edges per class across 3 distinct precision networks): 100% Exact-$K$, ARI = 0.98–1.00, and 100% TPR / 0% FPR across all cells up to $\text{IR}=15$.*
 
 ---
 
@@ -32,7 +46,7 @@ Install directly from GitHub:
 pip install git+https://github.com/ychsu987/FIND-LCTA.git
 ```
 
-Or install locally in editable mode from a cloned repository:
+Or install locally in editable mode:
 
 ```bash
 git clone https://github.com/ychsu987/FIND-LCTA.git
@@ -46,9 +60,9 @@ pip install -e .
 
 ## Quick Start
 
-### 1. Generate Synthetic Data (or Load Your Longitudinal DataFrame)
+### 1. Generate Synthetic Longitudinal Data (or Load Your Own DataFrame)
 
-`find_lcta` expects a long-format DataFrame with an individual ID column, a time column, an outcome column, and optional covariates.
+`find_lcta` expects a long-format DataFrame with an individual ID column, a time column, an outcome column, and optional covariates (time-invariant or time-varying).
 
 ```python
 import numpy as np
@@ -59,7 +73,7 @@ from find_lcta import (
     select_optimal_k,
 )
 
-# Define 3 true classes on Legendre basis [Intercept, Linear, Quad, Cubic]
+# 3 true classes on Legendre basis [Intercept, Linear, Quad, Cubic]
 betas = [
     np.array([10.0,  0.0, 0.0, 0.0]),  # Class 0: Constant
     np.array([15.0,  4.0, 0.0, 0.0]),  # Class 1: Linear
@@ -85,22 +99,22 @@ df, true_sigmas, true_sigma2 = generate_raw_clinical_data(
 )
 ```
 
-### 2. Build Orthogonal Legendre Design Matrices
+### 2. Build Orthogonal Legendre Design Matrices (General $p$ Random Effects)
 
-`build_design_matrices` supports arbitrary $p$ random effects via an integer `random_effects=p` (first $p$ columns of `X_f`), `"all"`, a full boolean mask, explicit column indices, `random_degree=d`, or the legacy 3-boolean format `[Intercept, Linear_Time, Covariates]`.
+`build_design_matrices` supports arbitrary $p$ random effects via `random_effects=p` (first $p$ columns of `X_f`), `"all"`, a full boolean mask, explicit column indices, `random_degree=d`, or `[Intercept, Linear_Time, All_Covariates]`.
 
 ```python
 X_f, X_r, patient_ids = build_design_matrices(
     df,
     id_col="Individual_ID",
     time_col="Time",
-    degree=3,            # Over-specified cubic basis; LASSO prunes unused terms
-    random_effects=2,    # General p random effects (e.g., 2, 4, "all", or boolean mask)
+    degree=3,            # Over-specified cubic basis; Adaptive LASSO prunes unused terms
+    random_effects=2,    # General p random effects (e.g., 2, 5, "all", or boolean mask)
 )
 y = df["Observation"].to_numpy()
 ```
 
-### 3. Fit `FindLCMM` (Fixed $K$ or Automated Model Selection)
+### 3. Fit `FindLCMM` (Fixed $K$ or Automated EBIC Selection)
 
 ```python
 # Option A: Fit a model with a known number of classes K
@@ -111,6 +125,8 @@ model = FindLCMM(
     cv_stop_iter=15,
     min_class_size=0.03,
     init="kmeans++",
+    adaptive_gamma=1.0,   # Zou (2006) Adaptive LASSO (set 0.0 for standard LASSO)
+    cv_strategy="group",  # Patient-grouped GroupKFold ('kfold' also supported)
     random_state=42,
 )
 model.fit(X_f, X_r, y, patient_ids, n_init=5)
@@ -123,8 +139,10 @@ df_metrics, best_model, best_k = select_optimal_k(
     y=y,
     patient_ids=patient_ids,
     k_range=range(2, 6),
-    criterion="ebic50",  # Options: 'aic', 'bic' / 'ebic0', 'ebic50', 'ebic100'
+    criterion="ebic50",   # 'aic', 'bic' / 'ebic0', 'ebic50', 'ebic100'
     n_init=5,
+    adaptive_gamma=1.0,
+    cv_strategy="group",
     random_state=42,
 )
 print(df_metrics)
@@ -139,14 +157,14 @@ from find_lcta import (
     plot_fitting_history,
 )
 
-# Patient-level hard labels and posterior probabilities (ordered by np.unique(patient_ids))
+# Patient-level predictions & posterior probabilities (ordered by np.unique(patient_ids))
 pred_classes = best_model.predict(X_f, X_r, y, patient_ids)
 posterior_probs = best_model.predict_proba(X_f, X_r, y, patient_ids)
 
-# Or append predictions and class probabilities directly to your DataFrame
+# Append hard assignments and class probabilities directly to your DataFrame
 df_assigned = best_model.assign_to_dataframe(df, "Individual_ID", X_f, X_r, y)
 
-# Visualize discovered trajectories, convergence, and random-effects networks
+# Plot trajectories, convergence history, and discovered random-effects matrices
 plot_fitted_trajectories(best_model, X_f, X_r, y, patient_ids)
 plot_covariance_heatmaps(best_model, feature_names=["Intercept", "Linear Slope"])
 plot_fitting_history(best_model)
@@ -154,9 +172,9 @@ plot_fitting_history(best_model)
 
 ---
 
-## Evaluation & Monte Carlo Benchmarking
+## Evaluation & Reproducible Simulation Study
 
-For simulation studies, `find_lcta` provides label-switching-invariant evaluation metrics (via Hungarian alignment) and a parallelized factorial sweep runner with automatic CSV checkpointing:
+`find_lcta` includes Hungarian label-switching alignment for parameter recovery (fixed-effects RMSE/TPR/FPR, covariance RMSE, and **off-diagonal precision-matrix network edge TPR/FPR/F1**) plus a parallel Monte Carlo sweep runner with incremental CSV checkpointing:
 
 ```python
 from find_lcta import (
@@ -167,17 +185,15 @@ from find_lcta import (
 
 patient_true = df.groupby("Individual_ID")["True_Class"].first().to_numpy()
 
-# 1. Clustering accuracy (Adjusted Rand Index & Hungarian-matched Macro-F1)
 ari = evaluate_clustering_accuracy(patient_true, pred_classes)
 macro_f1, label_mapping = calculate_matched_f1(patient_true, pred_classes)
 print(f"ARI: {ari:.3f} | Macro-F1: {macro_f1:.3f}")
 
-# 2. Parameter & sparsity recovery (when best_k == len(betas))
 if best_k == len(betas):
     recovery = align_and_evaluate_parameters(
         best_model, patient_true, pred_classes, betas, true_sigmas
     )
-    print(recovery)
+    print(recovery)  # Includes beta_rmse/tpr/fpr, sigma_rmse, and theta_edge_tpr/fpr/f1
 ```
 
-For full two-factor $(J_{\min} \times \text{IR})$ parallel Monte Carlo sweeps, see `run_factorial_sweep` in [src/find_lcta/benchmark.py](src/find_lcta/benchmark.py) and the methodology report in [findlcmm_methodology_and_validation_summary.md](findlcmm_methodology_and_validation_summary.md).
+To reproduce all Monte Carlo sweeps (`mean_driven`, `complex_mixture`, and `network_p5`), figures, and LaTeX tables, see [simulation_study.ipynb](simulation_study.ipynb) and [findlcmm_methodology_and_validation_summary.md](findlcmm_methodology_and_validation_summary.md).
